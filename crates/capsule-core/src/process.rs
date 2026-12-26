@@ -72,6 +72,118 @@ impl ResourceRecord {
     }
 }
 
+/// Renders observed processes as an ASCII parent/child tree with lifetime & RSS.
+pub fn render_process_tree(summary: &ProcessObservationSummary) -> Vec<String> {
+    use std::collections::{BTreeMap, HashSet};
+
+    if summary.observed_processes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut by_key: BTreeMap<u32, &ObservedProcess> = BTreeMap::new();
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for p in &summary.observed_processes {
+        by_key.entry(p.pid).or_insert(p);
+        children.entry(p.ppid).or_default().push(p.pid);
+    }
+    for kids in children.values_mut() {
+        kids.sort();
+        kids.dedup();
+    }
+
+    let mut roots: Vec<u32> = Vec::new();
+    if let Some(root_pid) = summary.root_pid
+        && by_key.contains_key(&root_pid)
+    {
+        roots.push(root_pid);
+    } else {
+        for p in &summary.observed_processes {
+            if !by_key.contains_key(&p.ppid) {
+                roots.push(p.pid);
+            }
+        }
+        roots.sort();
+        roots.dedup();
+    }
+
+    fn walk(
+        pid: u32,
+        prefix: &str,
+        is_last: bool,
+        is_root: bool,
+        by_key: &BTreeMap<u32, &ObservedProcess>,
+        children: &BTreeMap<u32, Vec<u32>>,
+        visited: &mut HashSet<u32>,
+        out: &mut Vec<String>,
+    ) {
+        if !visited.insert(pid) {
+            return;
+        }
+        let Some(p) = by_key.get(&pid) else {
+            return;
+        };
+        let connector = if is_root {
+            ""
+        } else if is_last {
+            "└── "
+        } else {
+            "├── "
+        };
+        let exe = p
+            .executable
+            .as_deref()
+            .and_then(|s| s.rsplit('/').next())
+            .unwrap_or("?");
+        let life_ms = p.last_seen_offset_ns.saturating_sub(p.first_seen_offset_ns) as f64 / 1_000_000.0;
+        let rss = p
+            .max_rss_bytes
+            .map(|b| format!(", rss={}", crate::report::format_bytes(b)))
+            .unwrap_or_default();
+        out.push(format!(
+            "{prefix}{connector}{exe} (pid={pid}, state={}, seen={life_ms:.0}ms{rss})",
+            p.state
+        ));
+
+        if let Some(kids) = children.get(&pid) {
+            let next_prefix = if is_root {
+                prefix.to_owned()
+            } else if is_last {
+                format!("{prefix}    ")
+            } else {
+                format!("{prefix}│   ")
+            };
+            for (idx, &kid) in kids.iter().enumerate() {
+                walk(
+                    kid,
+                    &next_prefix,
+                    idx + 1 == kids.len(),
+                    false,
+                    by_key,
+                    children,
+                    visited,
+                    out,
+                );
+            }
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut out = Vec::new();
+    for (idx, root) in roots.iter().enumerate() {
+        walk(
+            *root,
+            "",
+            idx + 1 == roots.len(),
+            true,
+            &by_key,
+            &children,
+            &mut visited,
+            &mut out,
+        );
+    }
+    out
+}
+
 /// Parsed fields from Linux `/proc/<pid>/stat`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcStatSample {

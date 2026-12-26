@@ -1,20 +1,26 @@
 # Capsule
 
-**A local-first Linux CLI that runs non-interactive commands under supervision, saves integrity-checkable execution evidence, and compares runs to reveal exactly what changed.**
+**A Linux-native execution forensics CLI.**
 
-**Core loop:** `run` → `inspect` → `diff` → `export` → `verify`
+**Understand what ran. Explain what changed.**
+
+Capsule supervises non-interactive Linux commands, preserves raw output bytes alongside process-tree observations, resource metrics, host/environment/Git context, and before/after workspace mutations, then compares executions with evidence-backed findings—with explicit limits on what was captured.
+
+**Core loop:** `run` → `inspect` → `diff` → `export` / `import` → `verify` → `report`
 
 ---
 
 ## Why Capsule?
 
-When a build or test behaves differently between two runs—or between your laptop and CI—plain terminal scrollback and a bare exit code leave you guessing. Capsule wraps your command without modifying how it runs, preserves `stdout` and `stderr` as raw bytes alongside outcome, timing, resource, host, environment, and best-effort process observations, and provides a deterministic **diff engine** that highlights concrete, evidence-backed differences without overclaiming causation.
+A bare exit code and scrolling terminal log rarely explain why a command failed, slowed down, or passed locally but failed in CI. Capsule focuses on **execution forensics**:
 
-- **Local-first & offline:** No cloud account, no daemon, no telemetry.
-- **No elevated privileges:** No root, `ptrace`, eBPF, or kernel modules required.
-- **Privacy-first defaults:** Environment values are excluded unless explicitly allowlisted, common secret flags are redacted best-effort, and storage uses `0700`/`0600` permissions.
-- **Integrity-checkable artifacts:** SHA-256 digests and canonical checksums verify internal consistency against the manifest (not cryptographic proof of origin).
-- **Honest capture limits:** Sampled, redacted, truncated, and unavailable data are always labeled explicitly—never disguised as zero or complete.
+- **Process-tree forensics:** Best-effort `/proc` descendant trees (with observed lifetimes, RSS, and PID/PPID lineage) plus subprocess added/removed diffs.
+- **Resource attribution:** Side-by-side comparison of wall duration, root CPU & peak RSS (`wait4(rusage)`), sampled tree RSS peak, observed process count, and top memory-heavy observed children.
+- **3-mode intelligent output diff:** `exact` (raw hashes/bytes), `text` (bounded LCS diff with context lines), and `normalized` (masks volatile timestamps, UUIDs, `/tmp/...` paths, and durations while keeping `.raw` untouched).
+- **Workspace mutation evidence:** Bounded before/after snapshot (`workspace.json`) recording created, modified, and deleted files with size, mode, SHA-256, and symlink targets (without claiming per-process file attribution).
+- **Flaky-test repeat analysis:** Explicit `capsule repeat --runs N -- <cmd>` reporting pass/fail distribution, outcome spread, exact & normalized stderr signature clusters, and resource ranges.
+- **Local-to-CI workflow:** `export` / `import` portable `.cap` (tar + zstd) archives, hardened `verify`, Markdown `report` (ready for `$GITHUB_STEP_SUMMARY`), and a failure-safe GitHub Actions example.
+- **Local-first & privacy-first:** No cloud account, daemon, root, `ptrace`, eBPF, or telemetry. Env values excluded unless allowlisted; `0700`/`0600` storage; SHA-256 integrity checks.
 
 ---
 
@@ -29,7 +35,8 @@ flowchart TD
     CORE["capsule-core"]
     CHILD["Supervised Child Process (process_group 0)"]
     PROC["/proc (sampled_best_effort)"]
-    ART["executions/&lt;uuid&gt;/ (manifest, .raw, events, checksums)"]
+    WS["Workspace Snapshot (before / after)"]
+    ART["executions/&lt;uuid&gt;/ (manifest, .raw, events, workspace, checksums)"]
     DB["capsule.db (rebuildable SQLite index)"]
     CAP[".cap Archive (tar + zstd)"]
 
@@ -39,16 +46,17 @@ flowchart TD
     SUP -->|"exec + pipes + SIGTERM/SIGKILL"| CHILD
     SUP -->|"wait4(rusage)"| CHILD
     SUP -->|"optional sampling"| PROC
+    CLI -->|"bounded scan"| WS
     CLI -->|"atomic staging rename"| ART
     ART -->|"upsert / rebuild"| DB
-    CORE -->|"pure compare_artifacts"| ART
-    CORE -->|"export / hardened verify"| CAP
+    CORE -->|"exact / text / normalized diff"| ART
+    CORE -->|"export / hardened verify / import"| CAP
 ```
 
 | Crate | Import | Responsibility |
 |---|---|---|
 | `crates/capsule-cli` | binary `capsule` | Clap CLI surface, exit-code mapping, command orchestration |
-| `crates/capsule-core` | `capsule_core` | Domain types, XDG paths, lossless `EncodedOsBytes`, atomic artifact staging, streaming SHA-256, `events.jsonl`, host/env/Git context, `/proc` parsers, SQLite index, pure `diff` engine, renderers (`text`/`json`/`ndjson`), `.cap` export/verify, `doctor`, TOML/env config |
+| `crates/capsule-core` | `capsule_core` | Domain types, XDG paths, `EncodedOsBytes`, atomic artifact staging, streaming SHA-256, `events.jsonl`, host/env/Git context, workspace snapshots, `/proc` parsers + tree renderer, SQLite index, 3-mode `diff` engine, `repeat` clustering, `text`/`markdown`/`json`/`ndjson` renderers, `.cap` export/import/verify, `doctor`, TOML/env config |
 | `crates/capsule-supervisor` | `capsule_supervisor` | Direct `Command` launch (`process_group(0)`), concurrent 64 KiB fixed-buffer pipe drainers, `signal-hook` forwarding (`SIGINT`/`SIGTERM`), single authoritative `wait4(WNOHANG)` reaper, background `/proc` descendant sampler |
 
 See [docs/architecture.md](docs/architecture.md) for engineering invariants.
@@ -76,6 +84,7 @@ $XDG_DATA_HOME/capsule/
         ├── stdout.raw          # raw stdout bytes (0600)
         ├── stderr.raw          # raw stderr bytes (0600)
         ├── events.jsonl        # append-only monotonic event log (0600)
+        ├── workspace.json      # optional before/after mutation summary (0600)
         └── git-context.json    # optional concise Git state (0600)
 
 $XDG_CACHE_HOME/capsule/
@@ -106,37 +115,37 @@ capsule doctor
 ## Quickstart
 
 ```bash
-# 1. Capture a baseline and a candidate run
-capsule run --label good -- sh -c 'echo ok; exit 0'
-capsule run --label broken -- sh -c 'echo ok; echo "Error: connection refused" >&2; exit 1'
+# 1. Capture runs (includes stdout/stderr, /proc tree, resources, Git & workspace snapshot)
+capsule run --label good -- cargo test --workspace
+capsule run --label broken -- cargo test --workspace
 
 # 2. List stored executions (or rebuild capsule.db from disk anytime)
 capsule list
 capsule list --status failed --limit 10
 capsule list --rebuild-index
 
-# 3. Inspect a run (summary, JSON, or exact raw bytes)
+# 3. Inspect a run (with process tree, workspace mutations, or raw bytes)
 capsule inspect latest
 capsule inspect latest --stderr --raw
 capsule inspect latest --format json
 
-# 4. Compare two runs (text, json, or ndjson)
+# 4. Compare two runs (exact, text with context, or normalized)
 capsule diff <baseline-id> latest
+capsule diff <baseline-id> latest --diff-mode exact
+capsule diff <baseline-id> latest --diff-mode normalized
 capsule diff <baseline-id> latest --format json
-capsule diff <baseline-id> latest --format ndjson
 
-# 5. Export and verify a portable .cap archive (tar + zstd)
-capsule export latest --output ./failure.cap
-capsule export latest --omit-stdout --omit-stderr --output ./meta-only.cap
-capsule verify ./failure.cap
+# 5. Analyze flaky tests (explicit opt-in)
+capsule repeat --runs 5 -- cargo test flaky_case
 
-# 6. Additional utilities
-capsule run --timeout 30s -- make build
-capsule run --env NODE_ENV=test --env-allow NODE_ENV -- npm test
-capsule config show
-capsule prune --older-than-days 30          # dry-run by default; add --yes to delete
-capsule completions bash                   # bash / zsh / fish / elvish / powershell
+# 6. Local-to-CI workflow (export, import, verify, Markdown summary)
+capsule export latest --output ./ci-failure.cap
+capsule verify ./ci-failure.cap
+capsule import ./ci-failure.cap
+capsule report latest --against <baseline-id> --format markdown
 ```
+
+See [.github/workflows/capsule-evidence-example.yml](.github/workflows/capsule-evidence-example.yml) for a failure-safe GitHub Actions setup that writes `$GITHUB_STEP_SUMMARY` and uploads `.cap` evidence even when tests fail.
 
 *(Unique ID prefixes work anywhere an execution ID is accepted.)*
 

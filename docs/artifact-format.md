@@ -21,6 +21,7 @@ $XDG_DATA_HOME/capsule/
         ├── stdout.raw          # raw stdout bytes (0600)
         ├── stderr.raw          # raw stderr bytes (0600)
         ├── events.jsonl        # append-only monotonic event log (0600)
+        ├── workspace.json      # optional before/after mutation summary (0600)
         └── git-context.json    # optional concise Git state (0600)
 
 $XDG_CACHE_HOME/capsule/

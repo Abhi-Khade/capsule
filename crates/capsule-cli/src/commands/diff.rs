@@ -1,14 +1,22 @@
-//! Implementation of `capsule diff`.
+//! Implementation of `capsule diff` (exact, text with context, and normalized modes).
 
 use std::process::ExitCode;
 
-use capsule_core::diff::{DiffOptions, compare_artifacts};
+use capsule_core::diff::{DiffOptions, OutputDiffMode, compare_artifacts};
 use capsule_core::error::EXIT_INTERNAL_ERROR;
 use capsule_core::paths::XdgPaths;
 use capsule_core::report::{render_diff_ndjson, render_diff_text, should_use_color};
 use capsule_core::storage::resolve_artifact_ref;
 
-use crate::cli::{DiffArgs, DiffOutputFormat};
+use crate::cli::{DiffArgs, DiffModeArg, DiffOutputFormat};
+
+pub fn map_diff_mode(arg: DiffModeArg) -> OutputDiffMode {
+    match arg {
+        DiffModeArg::Exact => OutputDiffMode::Exact,
+        DiffModeArg::Text => OutputDiffMode::Text,
+        DiffModeArg::Normalized => OutputDiffMode::Normalized,
+    }
+}
 
 pub fn execute(args: DiffArgs) -> ExitCode {
     let Some(paths) = XdgPaths::from_env() else {
@@ -32,8 +40,11 @@ pub fn execute(args: DiffArgs) -> ExitCode {
     };
 
     let opts = DiffOptions {
+        mode: map_diff_mode(args.diff_mode),
         max_bytes: args.max_bytes,
         max_lines: args.max_lines,
+        context_lines: args.context,
+        normalize_patterns: args.normalize_pattern,
         ..DiffOptions::default()
     };
     let report = compare_artifacts(&baseline, &candidate, opts);

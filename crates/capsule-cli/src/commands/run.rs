@@ -27,6 +27,9 @@ use capsule_core::os_bytes::EncodedOsBytes;
 use capsule_core::paths::{STDERR_FILENAME, STDOUT_FILENAME, XdgPaths};
 use capsule_core::process::ResourceRecord;
 use capsule_core::storage::ExecutionIndex;
+use capsule_core::workspace::{
+    DEFAULT_MAX_WORKSPACE_ENTRIES, diff_snapshots, snapshot_workspace,
+};
 use capsule_core::{PRODUCER_NAME, PRODUCER_VERSION, SCHEMA_VERSION};
 use capsule_supervisor::{ObserveOptions, StreamSinks, is_interactive_tty, run_supervised_full};
 use chrono::Utc;
@@ -62,16 +65,67 @@ pub fn execute(args: RunArgs) -> ExitCode {
         }
     });
 
-    let (request, custom_patterns, sampling_interval, git_enabled) =
-        match build_request(&args, &cfg, format) {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!("capsule: error: {err}");
-                return ExitCode::from(EXIT_INTERNAL_ERROR);
-            }
-        };
+    let (result, artifact_dir, artifact_state) = match execute_capture_inner(&args, &cfg, &paths, format) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("capsule: error: {err}");
+            return ExitCode::from(EXIT_INTERNAL_ERROR);
+        }
+    };
 
-    if is_interactive_tty() {
+    let exit_code = exit_code_for_outcome(&result.outcome);
+
+    match format {
+        OutputFormat::Json => {
+            let report = JsonRunReport {
+                schema_version: SCHEMA_VERSION,
+                producer: PRODUCER_NAME,
+                producer_version: PRODUCER_VERSION,
+                execution_id: result.id.to_string(),
+                artifact_dir: artifact_dir.map(|p| p.to_string_lossy().into_owned()),
+                artifact_state,
+                mapped_exit_code: exit_code,
+                result: &result,
+            };
+            match serde_json::to_string_pretty(&report) {
+                Ok(json) => println!("{json}"),
+                Err(err) => {
+                    eprintln!("capsule: error: failed to serialize JSON report: {err}");
+                    return ExitCode::from(EXIT_INTERNAL_ERROR);
+                }
+            }
+        }
+        OutputFormat::Text => {
+            emit_text_diagnostics(&result.outcome, &result.warnings);
+        }
+    }
+
+    ExitCode::from(exit_code)
+}
+
+/// Executes and persists a single supervised run (reused by `capsule repeat`).
+pub fn execute_capture(
+    args: &RunArgs,
+) -> Result<(capsule_core::execution::ExecutionResult, Option<PathBuf>), CapsuleError> {
+    let paths = XdgPaths::from_env();
+    let cfg = paths
+        .as_ref()
+        .and_then(|p| CapsuleConfig::load(p).ok())
+        .unwrap_or_default();
+    let (result, dir, _) = execute_capture_inner(args, &cfg, &paths, OutputFormat::Json)?;
+    Ok((result, dir))
+}
+
+fn execute_capture_inner(
+    args: &RunArgs,
+    cfg: &CapsuleConfig,
+    paths: &Option<XdgPaths>,
+    format: OutputFormat,
+) -> Result<(capsule_core::execution::ExecutionResult, Option<PathBuf>, Option<ArtifactState>), CapsuleError> {
+    let (request, custom_patterns, sampling_interval, git_enabled) =
+        build_request(args, cfg, format)?;
+
+    if format != OutputFormat::Json && is_interactive_tty() {
         eprintln!(
             "capsule: notice: interactive TTY detected; V1 captures piped non-interactive commands and does not record a PTY"
         );
@@ -104,7 +158,7 @@ pub fn execute(args: RunArgs) -> ExitCode {
     let mut sinks = StreamSinks::none();
     let started_mono = Instant::now();
 
-    if persist && let Some(ref xdg) = paths {
+    if persist && let Some(xdg) = paths {
         let partial = PartialManifest {
             schema_version: SCHEMA_VERSION.to_owned(),
             producer: PRODUCER_NAME.to_owned(),
@@ -174,16 +228,26 @@ pub fn execute(args: RunArgs) -> ExitCode {
         None
     };
 
+    let ws_enabled = cfg.workspace_snapshot && !args.no_workspace && staging.is_some();
+    let mut ws_ignores = cfg.workspace_ignores.clone();
+    ws_ignores.extend(args.workspace_ignore.iter().cloned());
+    let ws_before = ws_enabled
+        .then(|| snapshot_workspace(&effective_cwd, &ws_ignores, DEFAULT_MAX_WORKSPACE_ENTRIES));
+
     let observe = ObserveOptions {
         sampling_interval,
         events: event_writer.as_ref().map(EventLogWriter::emitter),
     };
 
     let run = run_supervised_full(&request, sinks, observe);
-    let exit_code = exit_code_for_outcome(&run.result.outcome);
+
+    let ws_summary = ws_before.map(|before| {
+        let after = snapshot_workspace(&effective_cwd, &ws_ignores, DEFAULT_MAX_WORKSPACE_ENTRIES);
+        diff_snapshots(&effective_cwd, &before, &after)
+    });
 
     // Finalize artifact atomically if staging succeeded.
-    let mut artifact_dir_out: Option<String> = None;
+    let mut artifact_dir_out: Option<PathBuf> = None;
     let mut artifact_state_out: Option<ArtifactState> = None;
 
     if let Some(st) = staging {
@@ -266,6 +330,12 @@ pub fn execute(args: RunArgs) -> ExitCode {
                 .ok()
         });
 
+        let workspace_path = ws_summary.as_ref().and_then(|ws| {
+            st.write_workspace(ws)
+                .map_err(|e| warnings.push(format!("failed writing workspace.json: {e}")))
+                .ok()
+        });
+
         let mut resources = ResourceRecord::from_root(run.result.root_resources.clone());
         resources.sampled_total_rss_peak_bytes = run.sampled_total_rss_peak_bytes;
         resources.sampled_process_count_max = run.sampled_process_count_max;
@@ -285,6 +355,7 @@ pub fn execute(args: RunArgs) -> ExitCode {
             host: host_ctx,
             environment: env_meta,
             git_context_path,
+            workspace_path,
             process_observation: run.process_observation,
             resources,
             output: OutputManifest {
@@ -306,13 +377,13 @@ pub fn execute(args: RunArgs) -> ExitCode {
         match st.finalize(manifest) {
             Ok((final_dir, finalized)) => {
                 artifact_state_out = Some(finalized.artifact.state);
-                artifact_dir_out = Some(final_dir.to_string_lossy().into_owned());
-                if let Some(ref xdg) = paths
+                if let Some(xdg) = paths
                     && let Ok(index) = ExecutionIndex::open(xdg)
                     && let Err(err) = index.upsert_manifest(&finalized, &final_dir)
                 {
                     eprintln!("capsule: warning: failed updating capsule.db index: {err}");
                 }
+                artifact_dir_out = Some(final_dir);
             }
             Err(err) => {
                 eprintln!(
@@ -322,32 +393,7 @@ pub fn execute(args: RunArgs) -> ExitCode {
         }
     }
 
-    match format {
-        OutputFormat::Json => {
-            let report = JsonRunReport {
-                schema_version: SCHEMA_VERSION,
-                producer: PRODUCER_NAME,
-                producer_version: PRODUCER_VERSION,
-                execution_id: request.id.to_string(),
-                artifact_dir: artifact_dir_out,
-                artifact_state: artifact_state_out,
-                mapped_exit_code: exit_code,
-                result: &run.result,
-            };
-            match serde_json::to_string_pretty(&report) {
-                Ok(json) => println!("{json}"),
-                Err(err) => {
-                    eprintln!("capsule: error: failed to serialize JSON report: {err}");
-                    return ExitCode::from(EXIT_INTERNAL_ERROR);
-                }
-            }
-        }
-        OutputFormat::Text => {
-            emit_text_diagnostics(&run.result.outcome, &run.result.warnings);
-        }
-    }
-
-    ExitCode::from(exit_code)
+    Ok((run.result, artifact_dir_out, artifact_state_out))
 }
 
 fn emit_text_diagnostics(outcome: &ExecutionOutcome, warnings: &[String]) {

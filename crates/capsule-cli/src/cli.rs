@@ -30,6 +30,12 @@ pub enum Commands {
     Diff(DiffArgs),
     /// Export an execution artifact to a portable `.cap` (tar + zstd) archive.
     Export(ExportArgs),
+    /// Strictly verify and import a `.cap` archive into local storage.
+    Import(ImportArgs),
+    /// Generate a Markdown or JSON report (single run or comparison) for CI/PR summaries.
+    Report(ReportArgs),
+    /// Explicitly run a command N times to analyze flakiness and variance.
+    Repeat(RepeatArgs),
     /// Verify integrity and safety of an artifact directory or `.cap` archive.
     Verify(VerifyArgs),
     /// Check Linux kernel, /proc, storage, SQLite index, and staging recovery health.
@@ -115,6 +121,14 @@ pub struct RunArgs {
     #[arg(long)]
     pub no_git_context: bool,
 
+    /// Disable before/after workspace mutation snapshotting.
+    #[arg(long)]
+    pub no_workspace: bool,
+
+    /// Additional directory/file name to ignore during workspace snapshots.
+    #[arg(long = "workspace-ignore", value_name = "NAME")]
+    pub workspace_ignore: Vec<String>,
+
     /// Run without writing an execution artifact to disk.
     #[arg(long)]
     pub no_persist: bool,
@@ -183,6 +197,19 @@ pub struct InspectArgs {
     pub format: OutputFormat,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DiffModeArg {
+    Exact,
+    Text,
+    Normalized,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ReportFormat {
+    Markdown,
+    Json,
+}
+
 #[derive(Debug, Args)]
 pub struct DiffArgs {
     /// Baseline execution ID, prefix, path, or `latest`.
@@ -190,6 +217,18 @@ pub struct DiffArgs {
 
     /// Candidate execution ID, prefix, path, or `latest`.
     pub candidate: String,
+
+    /// Output comparison mode (`exact`, `text` with context, or `normalized`).
+    #[arg(long, value_enum, default_value_t = DiffModeArg::Text)]
+    pub diff_mode: DiffModeArg,
+
+    /// Unchanged context lines retained around diff hunks.
+    #[arg(long, default_value_t = 2)]
+    pub context: usize,
+
+    /// Extra regex pattern masked when `--diff-mode normalized` is used.
+    #[arg(long = "normalize-pattern", value_name = "REGEX")]
+    pub normalize_pattern: Vec<String>,
 
     /// Maximum bytes read per stream when computing text diffs.
     #[arg(long, default_value_t = 262_144)]
@@ -201,6 +240,66 @@ pub struct DiffArgs {
 
     #[arg(long, value_enum, default_value_t = DiffOutputFormat::Text)]
     pub format: DiffOutputFormat,
+}
+
+#[derive(Debug, Args)]
+pub struct ImportArgs {
+    /// Path to a `.cap` archive file to verify and import.
+    pub archive: PathBuf,
+
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    pub format: OutputFormat,
+}
+
+#[derive(Debug, Args)]
+pub struct ReportArgs {
+    /// Target execution ID, prefix, path, or `latest`.
+    pub target: String,
+
+    /// Optional baseline execution to generate a comparison report instead.
+    #[arg(long)]
+    pub against: Option<String>,
+
+    /// Output comparison mode when `--against` is set.
+    #[arg(long, value_enum, default_value_t = DiffModeArg::Text)]
+    pub diff_mode: DiffModeArg,
+
+    #[arg(long, value_enum, default_value_t = ReportFormat::Markdown)]
+    pub format: ReportFormat,
+}
+
+#[derive(Debug, Args)]
+pub struct RepeatArgs {
+    /// Number of sequential supervised runs to execute (must be >= 2).
+    #[arg(long, default_value_t = 3)]
+    pub runs: usize,
+
+    /// Optional per-run timeout (e.g., 5s, 2m).
+    #[arg(long)]
+    pub timeout: Option<String>,
+
+    /// Working directory for each run.
+    #[arg(long)]
+    pub cwd: Option<PathBuf>,
+
+    /// Disable before/after workspace snapshots for repeated runs.
+    #[arg(long)]
+    pub no_workspace: bool,
+
+    /// Disable Git metadata collection.
+    #[arg(long)]
+    pub no_git_context: bool,
+
+    /// Extra regex pattern masked when clustering normalized stderr signatures.
+    #[arg(long = "normalize-pattern", value_name = "REGEX")]
+    pub normalize_pattern: Vec<String>,
+
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    pub format: OutputFormat,
+
+    /// Executable and exact argument vector (no shell interpretation).
+    #[arg(last = true, required = true, allow_hyphen_values = true, value_name = "COMMAND")]
+    pub command: Vec<OsString>,
 }
 
 #[derive(Debug, Args)]

@@ -18,6 +18,7 @@ struct JsonInspectReport<'a> {
     integrity: &'a capsule_core::artifact::VerifyResult,
     manifest: &'a capsule_core::artifact::Manifest,
     git_context: &'a Option<capsule_core::context::GitContext>,
+    workspace: &'a Option<capsule_core::workspace::WorkspaceMutationSummary>,
 }
 
 pub fn execute(args: InspectArgs) -> ExitCode {
@@ -68,6 +69,7 @@ pub fn execute(args: InspectArgs) -> ExitCode {
                 integrity: &loaded.integrity,
                 manifest: &loaded.manifest,
                 git_context: &loaded.git_context,
+                workspace: &loaded.workspace,
             };
             match serde_json::to_string_pretty(&report) {
                 Ok(json) => println!("{json}"),

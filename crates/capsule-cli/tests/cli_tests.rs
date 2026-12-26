@@ -472,3 +472,162 @@ fn config_show_prune_and_completions_work() {
     assert!(comp.status.success());
     assert!(String::from_utf8(comp.stdout).unwrap().contains("_capsule"));
 }
+
+#[test]
+fn forensics_diff_modes_workspace_repeat_import_and_markdown_report() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+
+    // 1. Run A: writes volatile timestamp + UUID + creates a file in workspace.
+    let a_out = isolated_cmd(root.path())
+        .args([
+            "run",
+            "--format",
+            "json",
+            "--cwd",
+            work.to_str().unwrap(),
+            "--no-git-context",
+            "--",
+            "sh",
+            "-c",
+            "echo '2026-12-27T01:02:03Z run 550e8400-e29b-41d4-a716-446655440000 took 12ms' >&2; echo a > gen.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(a_out.status.success());
+    let a_id = serde_json::from_slice::<serde_json::Value>(&a_out.stdout).unwrap()["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Run B: different volatile timestamp/UUID/duration, no file creation.
+    let b_out = isolated_cmd(root.path())
+        .args([
+            "run",
+            "--format",
+            "json",
+            "--cwd",
+            work.to_str().unwrap(),
+            "--no-git-context",
+            "--",
+            "sh",
+            "-c",
+            "echo '2026-12-28T09:10:11Z run 123e4567-e89b-12d3-a456-426614174000 took 99ms' >&2",
+        ])
+        .output()
+        .unwrap();
+    assert!(b_out.status.success());
+    let b_id = serde_json::from_slice::<serde_json::Value>(&b_out.stdout).unwrap()["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Workspace mutation recorded on Run A and flagged in diff.
+    let exact_diff = isolated_cmd(root.path())
+        .args(["diff", &a_id, &b_id, "--diff-mode", "exact", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(exact_diff.status.success());
+    let ed: serde_json::Value = serde_json::from_slice(&exact_diff.stdout).unwrap();
+    assert_eq!(ed["stderr"]["state"], "different");
+    assert_eq!(ed["stderr"]["classification"], "hash_mismatch");
+    assert!(ed["stderr"]["diff_lines"].as_array().unwrap().is_empty());
+    assert_eq!(ed["workspace"]["state"], "different");
+    let codes: Vec<&str> = ed["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"WORKSPACE_FILES_CHANGED"));
+
+    // Normalized diff recognizes volatile-only difference as identical normalized content.
+    let norm_diff = isolated_cmd(root.path())
+        .args(["diff", &a_id, &b_id, "--diff-mode", "normalized", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(norm_diff.status.success());
+    let nd: serde_json::Value = serde_json::from_slice(&norm_diff.stdout).unwrap();
+    assert_eq!(nd["stderr"]["normalized_match"], true);
+    assert_eq!(nd["stderr"]["state"], "identical");
+
+    // Diff text includes side-by-side RESOURCE COMPARISON table.
+    let diff_text = isolated_cmd(root.path())
+        .args(["diff", &a_id, &b_id, "--diff-mode", "text"])
+        .output()
+        .unwrap();
+    assert!(diff_text.status.success());
+    assert!(String::from_utf8(diff_text.stdout).unwrap().contains("RESOURCE COMPARISON"));
+
+    // Markdown report works for both single run and comparison.
+    let md_single = isolated_cmd(root.path())
+        .args(["report", &a_id, "--format", "markdown"])
+        .output()
+        .unwrap();
+    assert!(md_single.status.success());
+    assert!(String::from_utf8(md_single.stdout).unwrap().contains("## Capsule Execution"));
+
+    let md_diff = isolated_cmd(root.path())
+        .args(["report", &b_id, "--against", &a_id, "--format", "markdown"])
+        .output()
+        .unwrap();
+    assert!(md_diff.status.success());
+    assert!(String::from_utf8(md_diff.stdout).unwrap().contains("### Resources"));
+
+    // Export from store 1 -> Import into fresh isolated store 2 -> Inspect works.
+    let cap_file = root.path().join("ci-run.cap");
+    assert!(
+        isolated_cmd(root.path())
+            .args(["export", &a_id, "--output", cap_file.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let store2 = tempfile::tempdir().unwrap();
+    let imp = isolated_cmd(store2.path())
+        .args(["import", cap_file.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(imp.status.success());
+    let imp_json: serde_json::Value = serde_json::from_slice(&imp.stdout).unwrap();
+    assert_eq!(imp_json["execution_id"].as_str().unwrap(), a_id);
+    assert!(
+        isolated_cmd(store2.path())
+            .args(["inspect", &a_id])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Repeat command analyzes flaky pass/fail run distribution.
+    let counter = root.path().join("counter");
+    let flaky_script = format!(
+        "c=$(cat '{0}' 2>/dev/null || echo 0); c=$((c+1)); echo $c > '{0}'; if [ $c -eq 2 ]; then echo 'boom 12ms' >&2; exit 1; fi; echo 'ok' >&2",
+        counter.display()
+    );
+    let rep = isolated_cmd(root.path())
+        .args([
+            "repeat",
+            "--runs",
+            "3",
+            "--no-workspace",
+            "--no-git-context",
+            "--format",
+            "json",
+            "--",
+            "sh",
+            "-c",
+            &flaky_script,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(rep.status.code(), Some(1));
+    let rj: serde_json::Value = serde_json::from_slice(&rep.stdout).unwrap();
+    assert_eq!(rj["total_runs"], 3);
+    assert_eq!(rj["passed"], 2);
+    assert_eq!(rj["failed"], 1);
+    assert_eq!(rj["exact_stderr_clusters"].as_array().unwrap().len(), 2);
+}

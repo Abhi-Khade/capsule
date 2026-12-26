@@ -1,0 +1,42 @@
+name: Capsule CI Evidence Example
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test-with-capsule:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libzstd-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Capsule
+        run: cargo build --release
+
+      - name: Run tests under Capsule supervision
+        id: capsule_run
+        run: ./target/release/capsule run --label ci -- cargo test --workspace
+
+      - name: Write Markdown summary even on failure
+        if: always()
+        run: |
+          ./target/release/capsule report latest --format markdown >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Export portable .cap artifact even on failure
+        if: always()
+        run: |
+          ./target/release/capsule export latest --output ./ci-run.cap || true
+
+      - name: Upload Capsule artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capsule-ci-evidence
+          path: ./ci-run.cap
+          if-no-files-found: warn
+          # Locally: capsule import ./ci-run.cap && capsule diff <local-good-id> <ci-id>

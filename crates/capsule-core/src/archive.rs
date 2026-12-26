@@ -19,12 +19,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::artifact::{
-    ChecksumsFile, FileHashEntry, Manifest, VerifyResult, canonical_digest,
-    ensure_supported_major_version, hex_encode, sha256_file,
+    ChecksumsFile, FileHashEntry, LoadedArtifact, Manifest, VerifyResult, canonical_digest,
+    create_private_dir, ensure_supported_major_version, hex_encode, load_artifact, sha256_file,
+    sync_dir,
 };
 use crate::paths::{
     CHECKSUMS_FILENAME, EVENTS_FILENAME, GIT_CONTEXT_FILENAME, MANIFEST_FILENAME,
-    STDERR_FILENAME, STDOUT_FILENAME,
+    STDERR_FILENAME, STDOUT_FILENAME, WORKSPACE_FILENAME, XdgPaths,
 };
 
 /// Default limits protecting `capsule verify` against malformed/bomb archives.
@@ -78,7 +79,13 @@ pub fn export_artifact(
     let mut included = Vec::new();
     let mut omitted = Vec::new();
 
-    for name in [STDOUT_FILENAME, STDERR_FILENAME, EVENTS_FILENAME, GIT_CONTEXT_FILENAME] {
+    for name in [
+        STDOUT_FILENAME,
+        STDERR_FILENAME,
+        EVENTS_FILENAME,
+        GIT_CONTEXT_FILENAME,
+        WORKSPACE_FILENAME,
+    ] {
         let full = artifact_dir.join(name);
         if !full.is_file() {
             continue;
@@ -425,6 +432,100 @@ pub fn verify_archive(archive_path: &Path, limits: ArchiveLimits) -> VerifyResul
         errors,
         warnings,
     }
+}
+
+/// Validates a `.cap` archive strictly and safely imports it into local
+/// `executions/<uuid>/` using sibling staging + fsync + atomic rename.
+pub fn import_archive(
+    archive_path: &Path,
+    paths: &XdgPaths,
+    limits: ArchiveLimits,
+) -> io::Result<LoadedArtifact> {
+    // 1. Validate completely in streaming mode BEFORE writing any file to disk.
+    let verify = verify_archive(archive_path, limits);
+    if !verify.ok {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("archive failed verification: {}", verify.errors.join("; ")),
+        ));
+    }
+
+    // 2. Read manifest to obtain execution ID and ensure no collision.
+    let manifest = read_manifest_from_archive(archive_path)?;
+    let id = manifest.execution_id;
+    let executions_dir = paths.executions_dir();
+    create_private_dir(&executions_dir)?;
+    let final_dir = paths.execution_dir(id);
+    if final_dir.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("execution {id} already exists locally"),
+        ));
+    }
+
+    // 3. Extract validated regular single-level entries into sibling staging dir.
+    let staging_dir = paths.staging_dir(id);
+    create_private_dir(&staging_dir)?;
+
+    let extract_res = (|| -> io::Result<()> {
+        let file = File::open(archive_path)?;
+        let decoder = zstd::Decoder::new(file)?;
+        let mut tar = tar::Archive::new(decoder);
+        for entry_res in tar.entries()? {
+            let mut entry = entry_res?;
+            if !entry.header().entry_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "disallowed entry type during import",
+                ));
+            }
+            let rel = validate_safe_rel_path(&entry.path()?).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "unsafe path during import")
+            })?;
+            let dest = staging_dir.join(&rel);
+            let mut out = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&dest)?;
+            io::copy(&mut entry, &mut out)?;
+            out.flush()?;
+            out.sync_all()?;
+        }
+        sync_dir(&staging_dir)?;
+        fs::rename(&staging_dir, &final_dir)?;
+        sync_dir(&executions_dir)?;
+        Ok(())
+    })();
+
+    if let Err(err) = extract_res {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
+    load_artifact(&final_dir)
+}
+
+fn read_manifest_from_archive(archive_path: &Path) -> io::Result<Manifest> {
+    let file = File::open(archive_path)?;
+    let decoder = zstd::Decoder::new(file)?;
+    let mut tar = tar::Archive::new(decoder);
+    for entry_res in tar.entries()? {
+        let mut entry = entry_res?;
+        if let Some(rel) = validate_safe_rel_path(&entry.path()?)
+            && rel == MANIFEST_FILENAME
+        {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)?;
+            return serde_json::from_slice(&buf).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("invalid manifest: {e}"))
+            });
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("missing {MANIFEST_FILENAME} in archive"),
+    ))
 }
 
 /// Validates that an archive entry path is a clean single-level relative filename

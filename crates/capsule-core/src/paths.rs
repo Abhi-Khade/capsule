@@ -35,6 +35,9 @@ pub const CHECKSUMS_FILENAME: &str = "checksums.json";
 /// Optional Git context filename.
 pub const GIT_CONTEXT_FILENAME: &str = "git-context.json";
 
+/// Optional before/after workspace mutation summary filename.
+pub const WORKSPACE_FILENAME: &str = "workspace.json";
+
 /// Prefix for sibling staging directories inside `executions/`.
 pub const STAGING_PREFIX: &str = ".tmp-";
 

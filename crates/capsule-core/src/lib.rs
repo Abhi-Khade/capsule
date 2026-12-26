@@ -14,8 +14,10 @@ pub mod execution;
 pub mod os_bytes;
 pub mod paths;
 pub mod process;
+pub mod repeat;
 pub mod report;
 pub mod storage;
+pub mod workspace;
 
 /// Artifact and report schema version produced by this build.
 pub const SCHEMA_VERSION: &str = "1.0.0";

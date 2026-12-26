@@ -20,9 +20,10 @@ use crate::context::{EnvironmentMetadata, GitContext, HostContext, RedactedComma
 use crate::execution::{ExecutionId, ExecutionOutcome, StreamCaptureResult, TimingRecord};
 use crate::paths::{
     CHECKSUMS_FILENAME, EVENTS_FILENAME, GIT_CONTEXT_FILENAME, MANIFEST_FILENAME,
-    PARTIAL_MANIFEST_FILENAME, STDERR_FILENAME, STDOUT_FILENAME, XdgPaths,
+    PARTIAL_MANIFEST_FILENAME, STDERR_FILENAME, STDOUT_FILENAME, WORKSPACE_FILENAME, XdgPaths,
 };
 use crate::process::{ProcessObservationSummary, ResourceRecord};
+use crate::workspace::WorkspaceMutationSummary;
 use crate::{PRODUCER_NAME, PRODUCER_VERSION, SCHEMA_VERSION};
 
 /// Lifecycle state of an execution artifact.
@@ -115,6 +116,8 @@ pub struct Manifest {
     pub host: HostContext,
     pub environment: EnvironmentMetadata,
     pub git_context_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
     pub process_observation: ProcessObservationSummary,
     pub resources: ResourceRecord,
     pub output: OutputManifest,
@@ -240,6 +243,13 @@ impl ArtifactStaging {
         Ok(GIT_CONTEXT_FILENAME.to_owned())
     }
 
+    /// Writes optional `workspace.json` (`0600`).
+    pub fn write_workspace(&self, ws: &WorkspaceMutationSummary) -> io::Result<String> {
+        let path = self.staging_dir.join(WORKSPACE_FILENAME);
+        write_private_json(&path, ws)?;
+        Ok(WORKSPACE_FILENAME.to_owned())
+    }
+
     /// Executes the locked crash-durable finalization sequence:
     /// 1. Flush and `fsync` payload files
     /// 2. Compute payload SHA-256 hashes & validate schema
@@ -250,7 +260,12 @@ impl ArtifactStaging {
     pub fn finalize(self, mut manifest: Manifest) -> io::Result<(PathBuf, Manifest)> {
         // Sync existing payload files.
         let mut payload_names = vec![EVENTS_FILENAME.to_owned()];
-        for name in [STDOUT_FILENAME, STDERR_FILENAME, GIT_CONTEXT_FILENAME] {
+        for name in [
+            STDOUT_FILENAME,
+            STDERR_FILENAME,
+            GIT_CONTEXT_FILENAME,
+            WORKSPACE_FILENAME,
+        ] {
             let p = self.staging_dir.join(name);
             if p.exists() {
                 File::open(&p)?.sync_all()?;
@@ -372,6 +387,7 @@ pub struct LoadedArtifact {
     pub dir: PathBuf,
     pub manifest: Manifest,
     pub git_context: Option<GitContext>,
+    pub workspace: Option<WorkspaceMutationSummary>,
     pub integrity: VerifyResult,
 }
 
@@ -400,11 +416,17 @@ pub fn load_artifact(dir: &Path) -> io::Result<LoadedArtifact> {
         .and_then(|rel| fs::read_to_string(dir.join(rel)).ok())
         .and_then(|s| serde_json::from_str::<GitContext>(&s).ok());
 
+    let workspace = manifest
+        .workspace_path
+        .as_deref()
+        .and_then(|rel| crate::workspace::load_workspace_summary(dir, rel).ok().flatten());
+
     let integrity = verify_artifact_dir(dir);
     Ok(LoadedArtifact {
         dir: dir.to_path_buf(),
         manifest,
         git_context,
+        workspace,
         integrity,
     })
 }
