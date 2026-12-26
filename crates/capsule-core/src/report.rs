@@ -15,7 +15,9 @@ use crate::storage::IndexEntry;
 
 /// Controls whether ANSI color codes may be emitted.
 pub fn should_use_color(stdout_is_tty: bool) -> bool {
-    stdout_is_tty && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+    stdout_is_tty
+        && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+        && std::env::var_os("TERM").is_none_or(|v| v != "dumb")
 }
 
 /// Renders a concise summary-first `capsule inspect` text report.

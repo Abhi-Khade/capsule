@@ -1,4 +1,7 @@
 /target
+/site/dist
+__pycache__/
+*.pyc
 **/*.rs.bk
 *.swp
 *.db
