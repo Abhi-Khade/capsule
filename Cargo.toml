@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/capsule-cli",
+    "crates/capsule-core",
+    "crates/capsule-supervisor",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+capsule-core = { path = "crates/capsule-core" }
+capsule-supervisor = { path = "crates/capsule-supervisor" }
+
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive"] }
+clap_complete = "4.6"
+dirs = "6.0"
+getrandom = "0.3"
+libc = "0.2"
+regex = "1.11"
+rusqlite = { version = "0.37", features = [] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+signal-hook = "0.3"
+tar = "0.4"
+tempfile = "3.20"
+thiserror = "2.0"
+toml = "0.8"
+zstd = "0.13"

@@ -1,0 +1,27 @@
+[package]
+name = "capsule-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI entrypoint for Capsule"
+
+[[bin]]
+name = "capsule"
+path = "src/main.rs"
+
+[dependencies]
+capsule-core.workspace = true
+capsule-supervisor.workspace = true
+chrono.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+libc.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+zstd.workspace = true

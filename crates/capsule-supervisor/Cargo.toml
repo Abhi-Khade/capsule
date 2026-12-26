@@ -1,0 +1,15 @@
+[package]
+name = "capsule-supervisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Linux process-group supervisor, concurrent pipe drainer, and wait4 reaper for Capsule"
+
+[dependencies]
+capsule-core.workspace = true
+chrono.workspace = true
+libc.workspace = true
+signal-hook.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

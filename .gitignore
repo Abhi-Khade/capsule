@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+*.swp
+*.db
+*.db-shm
+*.db-wal
+.tmp-*
+.planning/
+Capsule_V1_PRD.docx
